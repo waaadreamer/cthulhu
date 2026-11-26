@@ -1,0 +1,19 @@
+# 公网侧受控中继服务：无本地业务库，只提供静态前端与受鉴权的 WSS 中继入口。
+# 配合 nginx：/v4/ → 127.0.0.1:8768，/v4/relay → 127.0.0.1:8771（需支持 WebSocket Upgrade）。
+[Unit]
+Description=Cthulhu v4 controlled relay server
+After=network-online.target
+
+[Service]
+WorkingDirectory=/root/cthulhu-v4
+ExecStart=/root/cthulhu-v4/.venv/bin/python -m cthulhu_v4 relay server \
+  --state /root/cthulhu-v4/.state-relay \
+  --port 8768 --ws-port 8771 \
+  --public-url https://47.115.202.248:8001/v4 \
+  --allowed-origin https://whimmmmm.fun:8001
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=20
+
+[Install]
+WantedBy=multi-user.target

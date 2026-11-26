@@ -220,6 +220,31 @@ def main(argv=None):
     canvas.add_argument('--port', type=int, default=8780)
     canvas.add_argument('--tick-interval', type=float, default=1)
 
+    rl = sub.add_parser('relay', help='受控 WebSocket 应用层中继（与中心解耦）')
+    rsub = rl.add_subparsers(dest='relay_cmd', required=True)
+    rs = rsub.add_parser('server', help='公网侧：托管静态前端并经 WSS 转发受控 API')
+    rs.add_argument('--state', default='.state-relay')
+    rs.add_argument('--host', default='127.0.0.1')
+    rs.add_argument('--port', type=int, default=8768, help='网页端口，默认只绑定 127.0.0.1')
+    rs.add_argument('--ws-host', default='127.0.0.1')
+    rs.add_argument('--ws-port', type=int, default=8771, help='开发机 WSS 接入端口')
+    rs.add_argument('--public-url', help='反向代理后的网页地址，如 https://host:8001/v4')
+    rs.add_argument('--allowed-origin', action='append', default=[], help='网页的其他公网来源，可重复')
+    rs.add_argument('--web-token-file', help='公网网页凭证文件（默认 <state>/web-token）')
+    rs.add_argument('--relay-token-file', help='开发机中继凭证文件（默认 <state>/relay-token）')
+    rs.add_argument('--tls-cert')
+    rs.add_argument('--tls-key')
+    rc = rsub.add_parser('client', help='开发机侧：主动连接公网中继并按白名单转发至本机中心')
+    rc.add_argument('--relay', required=True, help='公网中继 WebSocket 地址（wss://…）')
+    rc.add_argument('--relay-token-file', required=True, help='公网中继隧道凭证文件')
+    rc.add_argument('--center', default='http://127.0.0.1:8767', help='本机中心 HTTP 地址（仅限回环）')
+    rc.add_argument('--token-file', required=True, help='本机中心 web-token 文件')
+    rc.add_argument('--pin', help='可选：公网中继 TLS 证书 SHA-256 指纹')
+    rc.add_argument('--name', help='客户端标识名（默认主机名）')
+    rc.add_argument('--read-only', action='store_true', help='只读模式：拒绝所有 POST 写指令')
+    rc.add_argument('--audit-log', help='可选：写操作与被拒请求的 JSONL 审计日志路径')
+    rc.add_argument('--max-response-bytes', type=int, default=8 * 1024 * 1024)
+
     n = sub.add_parser('node', help='执行节点')
     nsub = n.add_subparsers(dest='node_cmd', required=True)
     j = nsub.add_parser('join'); j.add_argument('invite'); j.add_argument('--home')
@@ -240,6 +265,16 @@ def main(argv=None):
     elif args.cmd == 'canvas':
         from .canvas_server import serve
         asyncio.run(serve(args))
+    elif args.cmd == 'relay':
+        from .relay import run_relay_client, run_relay_server
+        if args.relay_cmd == 'server':
+            if bool(args.tls_cert) != bool(args.tls_key):
+                p.error('TLS 证书与私钥必须一起提供')
+            asyncio.run(run_relay_server(args))
+        else:
+            if args.max_response_bytes <= 0:
+                p.error('--max-response-bytes 必须大于零')
+            asyncio.run(run_relay_client(args))
     elif args.node_cmd == 'join':
         asyncio.run(join(args))
     elif args.node_cmd == 'run':

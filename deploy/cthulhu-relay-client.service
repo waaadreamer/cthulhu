@@ -1,0 +1,20 @@
+# 开发机侧受控中继客户端：独立于 cthulhu-v4 中心进程，按白名单将公网请求转发至本机中心。
+# 安装前请按开发机实际路径修改 WorkingDirectory、--relay、--relay-token-file 和 --token-file。
+[Unit]
+Description=Cthulhu v4 controlled relay client
+After=network-online.target cthulhu-v4.service
+
+[Service]
+WorkingDirectory=/path/to/cthulhu-v4
+ExecStart=/path/to/cthulhu-v4/.venv/bin/python -m cthulhu_v4 relay client \
+  --relay wss://whimmmmm.fun:8001/v4/relay \
+  --relay-token-file /path/to/cthulhu-v4/.state-relay/relay-token \
+  --center http://127.0.0.1:8767 \
+  --token-file /path/to/cthulhu-v4/.state/web-token \
+  --audit-log /path/to/cthulhu-v4/.state-relay/audit.jsonl
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=20
+
+[Install]
+WantedBy=multi-user.target
