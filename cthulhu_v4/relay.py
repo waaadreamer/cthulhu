@@ -28,6 +28,8 @@ from websockets.asyncio.server import serve
 from websockets.exceptions import ConnectionClosed, InvalidHandshake, InvalidURI
 
 from .canvas import BOARD_CSP
+from .monitor import Traffic
+from .store import Store
 from .transport import DEFLATE_CLIENT, DEFLATE_SERVER, cert_fingerprint
 from .util import MAX_FRAME
 from .web import CANVAS_CSP, CSP, MIME, STATIC, TEXT_MIME
@@ -46,10 +48,12 @@ PING_TIMEOUT = 20
 SAFE_REQ_HEADERS = ('If-None-Match',)
 SAFE_RES_HEADERS = ('ETag', 'X-Canvas-Now', 'Cache-Control', 'Vary')
 
-# Canvas ID 仅含安全字符；只放行只读 GET，不放行可写入任意执行脚本的 POST /api/canvas*。
+# Canvas ID 仅含安全字符：放行只读 GET 与 pause/resume/close 控制；
+# 仍禁止新建/编辑（POST /api/canvas、POST /api/canvas/<id>）与 tick，因为它们可注入或触发节点脚本执行。
 CANVAS_GET_RE = re.compile(r'^/api/canvas/[A-Za-z0-9_-]{1,128}(?:/data)?$')
+CANVAS_CONTROL_POST_RE = re.compile(r'^/api/canvas/[A-Za-z0-9_-]{1,128}/(?:pause|resume|close)$')
 
-# 默认允许的只读接口（含 /api/file，文件读取仍受节点侧 protected 目录与 4MB 上限保护）。
+# 默认放行除远程命令执行（/api/executions*）外的全部只读接口。
 DEFAULT_GET_PATHS = frozenset({
     '/api/state',
     '/api/events',
@@ -57,10 +61,11 @@ DEFAULT_GET_PATHS = frozenset({
     '/api/monitor',
     '/api/feishu/acl',
     '/api/file',
+    '/api/deploy',
     '/api/canvas',
 })
 
-# 默认允许的交互、指令与 Agent 模型选型接口；不含远程命令执行、部署、邀请、节点改配或 Canvas 写入。
+# 默认放行除远程命令执行与 Canvas 脚本写入外的全部业务写接口（含 invite、node 配置、agent 模型选型、deploy）。
 DEFAULT_POST_PATHS = frozenset({
     '/api/chat',
     '/api/task',
@@ -74,7 +79,12 @@ DEFAULT_POST_PATHS = frozenset({
     '/api/memory',
     '/api/settings',
     '/api/agent',
+    '/api/node',
     '/api/node/models',
+    '/api/node/update',
+    '/api/invite',
+    '/api/deploy',
+    '/api/demo/escalate',
 })
 
 
@@ -126,11 +136,12 @@ class RelayPolicy:
     """
 
     def __init__(self, *, get_paths=DEFAULT_GET_PATHS, post_paths=DEFAULT_POST_PATHS,
-                 allow_canvas_get=True, read_only=False, max_response_bytes=DEFAULT_MAX_RESPONSE_BYTES,
-                 response_filter=None):
+                 allow_canvas_get=True, allow_canvas_control=True, read_only=False,
+                 max_response_bytes=DEFAULT_MAX_RESPONSE_BYTES, response_filter=None):
         self.get_paths = frozenset(get_paths)
         self.post_paths = frozenset(post_paths)
         self.allow_canvas_get = allow_canvas_get
+        self.allow_canvas_control = allow_canvas_control
         self.read_only = bool(read_only)
         self.max_response_bytes = int(max_response_bytes)
         if self.max_response_bytes <= 0:
@@ -151,6 +162,8 @@ class RelayPolicy:
             if self.read_only:
                 return False, f'受控中继当前为只读模式，已拒绝：POST {path}'
             if path in self.post_paths:
+                return True, None
+            if self.allow_canvas_control and CANVAS_CONTROL_POST_RE.fullmatch(path):
                 return True, None
             return False, f'受控中继未放行该接口：POST {path}'
         return False, f'不支持的请求方法：{method}'
@@ -203,6 +216,11 @@ class RelayServer:
         self.upstream = None
         self.next_id = 0
         self.inflight_gate = None
+        # 公网中继自身按出站流量计费，因此 /api/monitor 直接采样本机网卡并落在独立小库 monitor.db，
+        # 不转发去读开发机流量，也与中心业务库完全解耦。
+        self.monitor_store = Store(self.state_dir / 'monitor.db')
+        self.traffic = Traffic(self.monitor_store)
+        self.monitor_task = None
 
     def _build_http(self):
         relay = self
@@ -233,6 +251,13 @@ class RelayServer:
                     return self.respond(401, {'error': '请填写访问凭证'})
                 if not _safe_api_path(url.path):
                     return self.respond(403, {'error': f'非法接口路径：{url.path}'})
+                if self.command == 'GET' and url.path == '/api/monitor':
+                    # 监控面板展示公网中继本机流量，不经过开发机；开发机离线时也能查看计费流量。
+                    future = asyncio.run_coroutine_threadsafe(relay.monitor_panels(), relay.loop)
+                    try:
+                        return self.respond(200, future.result(timeout=10))
+                    except Exception as e:
+                        return self.respond(500, {'error': f'读取本机监控失败：{e}'})
                 try:
                     length = int(self.headers.get('Content-Length', '0'))
                     if length < 0 or length > MAX_REQUEST_BODY:
@@ -368,9 +393,13 @@ class RelayServer:
         scheme = 'wss' if self.tls_cert else 'ws'
         return f'{scheme}://{self.ws_host}:{self.ws_actual_port}'
 
+    async def monitor_panels(self):
+        return {'traffic': self.traffic.summary()}
+
     async def start(self):
         self.loop = asyncio.get_running_loop()
         self.inflight_gate = asyncio.Semaphore(MAX_SERVER_INFLIGHT)
+        self.monitor_task = asyncio.create_task(self.traffic.run())
         tls = None
         if self.tls_cert:
             tls = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
@@ -385,6 +414,10 @@ class RelayServer:
         self.http_thread.start()
 
     async def stop(self):
+        if self.monitor_task is not None:
+            self.monitor_task.cancel()
+            await asyncio.gather(self.monitor_task, return_exceptions=True)
+            self.monitor_task = None
         if self.upstream is not None:
             up, self.upstream = self.upstream, None
             up.fail_all('公网中继服务正在停止')
@@ -395,6 +428,9 @@ class RelayServer:
         if self.http_server is not None:
             await asyncio.to_thread(self.http_server.shutdown)
             await asyncio.to_thread(self.http_server.server_close)
+        if self.monitor_store is not None:
+            self.monitor_store.close()
+            self.monitor_store = None
 
 
 class RelayClient:

@@ -24,6 +24,7 @@ class RelayPolicyTests(unittest.TestCase):
             ('GET', '/api/monitor'),
             ('GET', '/api/feishu/acl'),
             ('GET', '/api/file'),
+            ('GET', '/api/deploy'),
             ('GET', '/api/canvas'),
             ('GET', '/api/canvas/canvas_1234abcd'),
             ('GET', '/api/canvas/canvas_1234abcd/data'),
@@ -39,7 +40,15 @@ class RelayPolicyTests(unittest.TestCase):
             ('POST', '/api/memory'),
             ('POST', '/api/settings'),
             ('POST', '/api/agent'),
+            ('POST', '/api/node'),
             ('POST', '/api/node/models'),
+            ('POST', '/api/node/update'),
+            ('POST', '/api/invite'),
+            ('POST', '/api/deploy'),
+            ('POST', '/api/demo/escalate'),
+            ('POST', '/api/canvas/canvas_1234abcd/pause'),
+            ('POST', '/api/canvas/canvas_1234abcd/resume'),
+            ('POST', '/api/canvas/canvas_1234abcd/close'),
         ]
         for method, path in allowed:
             ok, reason = policy.check(method, path)
@@ -52,14 +61,8 @@ class RelayPolicyTests(unittest.TestCase):
             ('POST', '/api/canvas'),
             ('POST', '/api/canvas/canvas_1234abcd'),
             ('POST', '/api/canvas/tick'),
-            ('POST', '/api/canvas/canvas_1234abcd/pause'),
+            ('POST', '/api/canvas/canvas_1234abcd/unknown'),
             ('GET', '/api/canvas/canvas_1234abcd/extra'),
-            ('GET', '/api/deploy'),
-            ('POST', '/api/deploy'),
-            ('POST', '/api/invite'),
-            ('POST', '/api/node'),
-            ('POST', '/api/node/update'),
-            ('POST', '/api/demo/escalate'),
             ('GET', '/api/canvas/../deploy'),
             ('GET', '/api/%64eploy'),
             ('GET', '/api//state'),
@@ -192,12 +195,19 @@ class RelayEndToEndTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(status, 200)
         self.assertTrue(json.loads(same)['unchanged'])
 
-        # 2. POST /api/chat 与 POST /api/agent（模型选型）
+        # 2. POST /api/chat、POST /api/agent、POST /api/invite 与 POST /api/node
         status, _, _ = await self.req('/api/chat', body={'text': 'hello relay'})
         self.assertEqual(status, 200)
         status, _, updated = await self.req('/api/agent', body={'agent': 'master', 'backend': 'demo', 'model': 'demo-v2'})
         self.assertEqual(status, 200)
         self.assertEqual(json.loads(updated)['model'], 'demo-v2')
+        self.app.galaxy_url = f'ws://127.0.0.1:{self.app.ws_actual_port}'
+        status, _, inv = await self.req('/api/invite', body={'name': 'gpu1'})
+        self.assertEqual(status, 200)
+        self.assertIn('blob', json.loads(inv))
+        status, _, node_cfg = await self.req('/api/node', body={'node': 'local', 'max_turns': 6})
+        self.assertEqual(status, 200)
+        self.assertEqual(json.loads(node_cfg)['max_turns'], 6)
 
         # 3. GET /api/file 正常读文件，且仍受 center 状态目录保护（不能读出 web-token）。
         ref = urllib.parse.quote(f'local::{self.sample_file}', safe='')
@@ -240,46 +250,50 @@ class RelayEndToEndTests(unittest.IsolatedAsyncioTestCase):
             ('POST', '/api/executions', {'node_id': 'local', 'cwd': self.tmp.name, 'script': 'echo pwn'}),
             ('GET', '/api/executions', None),
             ('POST', '/api/executions/cancel', {'id': 'exec_1'}),
-            ('POST', '/api/invite', {'name': 'rogue'}),
-            ('POST', '/api/deploy', {}),
-            ('GET', '/api/deploy', None),
-            ('POST', '/api/node', {'node': 'local', 'max_turns': 1}),
-            ('POST', '/api/node/update', {'node': 'local'}),
             ('POST', '/api/canvas', {'name': 'pwn', 'node_id': 'local', 'cwd': self.tmp.name,
                                      'script': 'echo pwn', 'html_template': '<h1>x</h1>', 'interval': 60, 'timeout': 2}),
             ('POST', '/api/canvas/' + board['id'], {'revision': board['revision'], 'script': 'echo pwn'}),
             ('POST', '/api/canvas/tick', {'worker': 'fake'}),
-            ('POST', '/api/canvas/' + board['id'] + '/pause', {}),
         ]
         for method, path, body in blocked_cases:
             status, _, raw = await self.req(path, body=body, method=method)
             self.assertEqual(status, 403, f'{method} {path} 应当返回 403，实际 {status} {raw}')
 
-        # 中心侧零副作用
+        # Canvas 暂停/恢复不注入脚本，允许通过中继控制
+        self.assertEqual((await self.req('/api/canvas/' + board['id'] + '/pause', body={}))[0], 200)
+        self.assertEqual((await self.req('/api/canvas/' + board['id'] + '/resume', body={}))[0], 200)
+
+        # 中心侧零远程执行/脚本注入副作用
         self.assertEqual(len(self.app.center.store.all('canvas')), before_canvases)
         self.assertEqual(len(self.app.center.store.all('execution')), before_execs)
-        self.assertIsNone(self.app.center.store.find('node', 'rogue'))
 
-        # 审计日志记录了拒绝记录，且不包含任何 token
+        # 审计日志记录了拒绝记录与 POST 控制记录，且不包含任何 token
         text = self.audit_path.read_text(encoding='utf-8')
         entries = [json.loads(line) for line in text.splitlines()]
-        self.assertGreaterEqual(len(entries), len(blocked_cases))
-        self.assertTrue(all(not e['allowed'] and e['status'] == 403 for e in entries))
+        denied_entries = [e for e in entries if not e['allowed']]
+        self.assertEqual(len(denied_entries), len(blocked_cases))
+        self.assertTrue(all(e['status'] == 403 for e in denied_entries))
         for secret in (self.server.web_token, self.server.relay_token, self.app.web.token):
             self.assertNotIn(secret, text)
 
     async def test_offline_503_and_reconnect_and_replacement(self):
-        # 停掉开发机客户端后立刻返回 503
+        # 停掉开发机客户端后立刻返回 503，但 /api/monitor 仍由公网中继本机直接提供（200）。
         await self._stop_client()
         status, _, body = await self.req('/api/state')
         self.assertEqual(status, 503)
         self.assertIn('未连接', json.loads(body)['error'])
+        self.server.traffic.iface = 'relay-eth0'
+        status, _, mon_body = await self.req('/api/monitor')
+        self.assertEqual(status, 200)
+        mon = json.loads(mon_body)
+        self.assertEqual(mon['traffic']['iface'], 'relay-eth0')
+        self.assertEqual(len(mon['traffic']['hours']), 24)
 
-        # 重新连上后恢复 200
+        # 重新连上后恢复 200；拉大重连间隔，避免下面被 dev-box-3 顶替后 50ms 内立刻反抢连接造成测试竞态。
         self.client = RelayClient(
             self.server.ws_url(), self.server.relay_token,
             self.app.web.url, self.app.web.token,
-            name='dev-box-2', reconnect_base=0.05, log=lambda *a, **k: None)
+            name='dev-box-2', reconnect_base=10.0, log=lambda *a, **k: None)
         self.client_task = asyncio.create_task(self.client.run())
         await asyncio.wait_for(self.client.connected_event.wait(), 5)
         self.assertEqual((await self.req('/api/state'))[0], 200)
