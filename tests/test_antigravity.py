@@ -148,6 +148,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
             self.assertIn('--dangerously-skip-permissions', argv)
             self.assertEqual(env['GEMINI_API_KEY'], 'secret-key')
             self.assertEqual(env['GOOGLE_GEMINI_BASE_URL'], 'https://same.example')
+            # 显式入口仍用节点私有目录（自带登录才复用默认 agy 状态目录）。
             self.assertEqual(argv[argv.index('--gemini-dir') + 1], str(self.sink.native_dir))
         self.assertEqual(self.sink.pids[-1], None)
 
@@ -235,6 +236,8 @@ class NativeLoginTests(unittest.IsolatedAsyncioTestCase):
             finally: await rt.close()
         # 不自带登录时不要求 Gemini key，也不强制 modelProvider；Claude 变量全部剔除。
         self.assertNotIn('modelProvider', ' '.join(launches[0]))
+        # 自带登录必须复用默认状态目录，否则 ACP 找不到 OAuth 认证。
+        self.assertEqual(launches[0][launches[0].index('--gemini-dir') + 1], str(Path.home() / '.gemini'))
         for k in ('GEMINI_API_KEY', 'GOOGLE_GEMINI_BASE_URL', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN'):
             self.assertNotIn(k, envs[0])
         # 报错里回显的继承凭据仍要在进入中心前遮蔽。

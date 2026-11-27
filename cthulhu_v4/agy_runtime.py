@@ -79,7 +79,10 @@ class AntigravityRuntime(ProcessRuntime):
         native_dir = Path(self.sink.native_dir)
         native_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.log_path = native_dir / ('acp-' + uuid.uuid4().hex + '.log')
-        argv = ['agy', 'acp', '--gemini-dir', str(native_dir), '--disable-telemetry',
+        # agy 自带的 Google 登录（OAuth）只在默认状态目录里；指向隔离目录会让 ACP 报
+        # Authentication required。本机日志仍写节点私有目录，不受影响。
+        gemini_dir = (Path(os.path.expanduser('~')) / '.gemini') if login else native_dir
+        argv = ['agy', 'acp', '--gemini-dir', str(gemini_dir), '--disable-telemetry',
                 '--log-file', str(self.log_path), '--dangerously-skip-permissions']
         if not login:
             # 只有显式入口才声明 gemini-api-key；自带登录下这条会把 agy 切到 GEMINI_API_KEY
