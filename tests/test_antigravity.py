@@ -95,7 +95,7 @@ class CatalogTests(unittest.IsolatedAsyncioTestCase):
         with patch('cthulhu_v4.antigravity.claude_credentials', return_value=('secret', 'https://same.example')), \
              patch('asyncio.create_subprocess_exec', AsyncMock(return_value=Proc())) as launch, \
              patch('cthulhu_v4.antigravity.gateway_models', return_value=[{'name': 'claude-opus'}]):
-            result = await catalog({})
+            result = await catalog({'CTHULHU_ANTIGRAVITY_BASE_URL': 'https://same.example'})
         self.assertEqual(result['status'], 'unavailable')
         self.assertEqual(result['list'][0]['availability'], 'unavailable')
         self.assertIn('不代表', result['source'])
@@ -103,8 +103,12 @@ class CatalogTests(unittest.IsolatedAsyncioTestCase):
         self.assertNotIn('secret', json.dumps(result))
 
     async def test_unconfigured_and_failed_refresh_never_invent_models(self):
-        with patch('cthulhu_v4.antigravity.claude_credentials', side_effect=ValueError('待配置')):
-            result = await discover(['antigravity'], {})
+        class Proc:
+            returncode = 1
+            async def communicate(self): return b'', b'gateway down'
+        with patch('cthulhu_v4.antigravity.claude_credentials', side_effect=ValueError('待配置')), \
+             patch('asyncio.create_subprocess_exec', AsyncMock(return_value=Proc())):
+            result = await discover(['antigravity'], {'CTHULHU_ANTIGRAVITY_BASE_URL': 'https://same.example'})
         self.assertEqual(result['antigravity']['list'], [])
         self.assertEqual(result['antigravity']['status'], 'unconfigured')
         self.assertEqual(clean(result)['antigravity']['status'], 'unconfigured')
@@ -114,6 +118,7 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.sink = FakeSink(); self.sink.native_dir = Path(self.tmp.name) / 'native'
+        self.sink.agy_base_url = 'https://same.example'
         self.agent = {'id': 'master', 'backend': 'antigravity', 'cwd': self.tmp.name, 'session': None, 'model': 'gemini-4-argon-high'}
         self.launches, self.envs = [], []
         original = asyncio.create_subprocess_exec
@@ -185,6 +190,56 @@ class RuntimeTests(unittest.IsolatedAsyncioTestCase):
         for text in ('wrong-session', 'cancelled', 'rpc-error'):
             with self.assertRaises(RuntimeError) as caught: await self.run_turn(text)
             self.assertNotIn('secret-key', str(caught.exception))
+
+
+class NativeLoginTests(unittest.IsolatedAsyncioTestCase):
+    """agy 自带登录：配置里有 ANTHROPIC_* 时也不能把 Claude 网关当 Gemini 端点。"""
+    async def test_catalog_uses_cli_login_and_ignores_claude_gateway(self):
+        class Proc:
+            returncode = 0
+            async def communicate(self): return b'gemini-4-neon-high\tGemini 4 Neon\n', b''
+        with tempfile.TemporaryDirectory() as tmp:
+            Path(tmp, 'settings.json').write_text(json.dumps({'env': {
+                'ANTHROPIC_BASE_URL': 'https://ai-gateway.example/anthropic', 'ANTHROPIC_AUTH_TOKEN': 'secret'}}))
+            with patch('cthulhu_v4.antigravity.claude_credentials', side_effect=AssertionError('不应读 Claude 设置')), \
+                 patch('asyncio.create_subprocess_exec', AsyncMock(return_value=Proc())) as launch:
+                result = await catalog({'CLAUDE_CONFIG_DIR': tmp})
+        argv, kw = launch.call_args.args, launch.call_args.kwargs
+        self.assertEqual(argv, ('agy', '--settings', '{}', 'models'))
+        self.assertNotIn('modelProvider', ' '.join(argv))
+        for k in ('GEMINI_API_KEY', 'GOOGLE_GEMINI_BASE_URL', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN'):
+            self.assertNotIn(k, kw['env'])
+        self.assertEqual(result['status'], 'unverified')
+        self.assertEqual(result['base_source'], 'agy')
+        self.assertEqual(result['list'][0]['id'], 'gemini-4-neon-high')
+        self.assertNotIn('secret', json.dumps(result))
+        self.assertNotIn('ai-gateway', json.dumps(result))
+
+    async def test_runtime_keeps_agy_login_and_scrubs_inherited_secrets(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        sink = FakeSink(); sink.native_dir = Path(tmp.name) / 'native'
+        agent = {'id': 'master', 'backend': 'antigravity', 'cwd': tmp.name, 'session': None, 'model': 'gemini-4-argon-high'}
+        launches, envs = [], []
+        original = asyncio.create_subprocess_exec
+        async def spawn(*argv, **kwargs):
+            launches.append(argv); envs.append(kwargs['env'])
+            return await original(sys.executable, str(Path(__file__).with_name('fake_agy.py')), *argv[1:], **kwargs)
+        with patch('asyncio.create_subprocess_exec', spawn), \
+             patch('cthulhu_v4.agy_runtime.claude_credentials', side_effect=AssertionError('自带登录不应读 Claude 设置')), \
+             patch.dict(os.environ, {'ANTHROPIC_BASE_URL': 'https://ai-gateway.example/anthropic',
+                                     'ANTHROPIC_AUTH_TOKEN': 'secret-key', 'GEMINI_API_KEY': 'other-key'}):
+            rt = make_runtime(sink, agent)
+            try:
+                self.assertEqual(await asyncio.wait_for(rt.run('one'), 3), 'native result')
+            finally: await rt.close()
+        # 不自带登录时不要求 Gemini key，也不强制 modelProvider；Claude 变量全部剔除。
+        self.assertNotIn('modelProvider', ' '.join(launches[0]))
+        for k in ('GEMINI_API_KEY', 'GOOGLE_GEMINI_BASE_URL', 'ANTHROPIC_BASE_URL', 'ANTHROPIC_AUTH_TOKEN'):
+            self.assertNotIn(k, envs[0])
+        # 报错里回显的继承凭据仍要在进入中心前遮蔽。
+        self.assertEqual(rt.safe('boom secret-key boom'), 'boom [redacted] boom')
+        self.assertNotIn('other-key', rt.safe('x other-key y'))
 
 
 class RoutingTests(unittest.IsolatedAsyncioTestCase):

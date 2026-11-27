@@ -1,13 +1,16 @@
 """Antigravity 的节点本机配置与目录，不把认证材料传回中心。
 
-agy 1.5.3 支持 Gemini API，不能把 Claude 的 Messages 协议当成兼容证据。
-只继承本项目 ClaudeRuntime 会读取的设置，不执行交互 shell 函数或 apiKeyHelper。
+节点没有显式配置 Gemini 入口时，agy 用它自己登录的默认后端：不读 Claude 设置，也不强制
+modelProvider=gemini，免得把 Claude 网关地址（如 .../anthropic）当成 Gemini 端点。
+显式入口仍按原规则继承 Claude 凭据。agy 1.5.3 支持 Gemini API，不能把 Claude 的 Messages
+协议当成兼容证据；不执行交互 shell 函数或 apiKeyHelper。
 """
 import asyncio
 import json
 import hashlib
 import re
 import signal
+import shutil
 import os
 import tempfile
 import urllib.error
@@ -116,8 +119,49 @@ def gateway_models(key, base, env, timeout=15):
     raise ValueError('渠道模型目录超过分页上限')
 
 
+async def native_login_catalog(env, timeout=30):
+    """agy 自带登录：目录来自 CLI 本身，不读 Claude 设置，也不宣称推理协议已验证。"""
+    info = {'list': [], 'source': SOURCE, 'status': 'unverified', 'error': None, 'base_source': 'agy'}
+    child_env = {k: v for k, v in env.items()
+                 if not k.startswith(('GEMINI_', 'GOOGLE_', 'ANTHROPIC_', 'CTHULHU_ANTIGRAVITY_'))}
+    tmp = tempfile.mkdtemp(prefix='cthulhu-agy-models-')
+    proc = None
+    try:
+        proc = await asyncio.create_subprocess_exec('agy', '--settings', '{}', 'models',
+            cwd=tmp, env=child_env,
+            stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE, start_new_session=True)
+        try:
+            stdout, stderr = await asyncio.wait_for(proc.communicate(), timeout)
+        finally:
+            if proc.returncode is None:
+                try: os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError: pass
+                await proc.wait()
+        shutil.rmtree(tmp, ignore_errors=True)
+    except asyncio.TimeoutError:
+        info.update(status='error', error=f'agy models 超过 {timeout} 秒未响应')
+        return info
+    if proc.returncode:
+        info.update(status='error', error='agy models 失败：' + stderr.decode(errors='replace')[-250:])
+        return info
+    for line in stdout.decode(errors='replace').splitlines():
+        slug, sep, name = line.partition('\t')
+        if sep and re.fullmatch(r'[A-Za-z0-9][A-Za-z0-9._-]{0,99}', slug):
+            info['list'].append({'id': slug, 'name': name[:120], 'availability': 'unverified'})
+    if not info['list']:
+        info.update(status='error', error='agy models 未返回可解析的 slug/名称目录')
+        return info
+    info['error'] = '使用 agy 自带登录；推理协议与额度未经验证'
+    return info
+
+
 async def catalog(env, cwd=None, timeout=30):
-    """目录查询不发推理请求。CLI slug 与渠道目录分开，不能拿官方目录证明账户可用。"""
+    """目录查询不发推理请求。CLI slug 与渠道目录分开，不能拿官方目录证明账户可用。
+
+    未显式配置 Gemini 入口时走 agy 自带登录；只有节点给出的有据入口才继承 Claude 凭据。
+    """
+    if not env.get('CTHULHU_ANTIGRAVITY_BASE_URL'):
+        return await native_login_catalog(env, timeout)
     info = {'list': [], 'source': SOURCE, 'status': 'unconfigured', 'error': None}
     try:
         key, base = claude_credentials(env, cwd)

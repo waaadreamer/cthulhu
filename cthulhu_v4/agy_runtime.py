@@ -1,10 +1,12 @@
 """原生 agy ACP v1 适配器：节点保存原生会话，中心只保存 session 指针。
 
 选择 ACP 是为了在 new/load 中注入本回合 MCP，不改用户全局 MCP 配置，
-也不让并行 agent 共享认证 token。默认继承 Claude 配置，但不转换模型协议。
+也不让并行 agent 共享认证 token。默认走 agy 自带登录；只有节点显式配置了同源
+Gemini 入口才继承 Claude 凭据当 API key。两种情况都不转换模型协议。
 """
 import asyncio
 import json
+import os
 import uuid
 import re
 from pathlib import Path
@@ -21,6 +23,8 @@ class AntigravityRuntime(ProcessRuntime):
         self.final, self.fatal = [], False
         self.loading = True
         self.key, self.base = None, None
+        self.login = None
+        self.secrets = []
         self.log_path = None
         self.log_offset = 0
         self.config = {}
@@ -32,6 +36,15 @@ class AntigravityRuntime(ProcessRuntime):
             raise ValueError(self.sink.agy_config_error)
         if getattr(self.sink, 'agy_base_url', None):
             env['CTHULHU_ANTIGRAVITY_BASE_URL'] = self.sink.agy_base_url
+        self.login = not env.get('CTHULHU_ANTIGRAVITY_BASE_URL')
+        if self.login:
+            # 没有显式 Gemini 入口时用 agy 自己登录的默认后端：任何 ANTHROPIC/GEMINI/GOOGLE
+            # 变量都会让它改走去 Claude 网关（例如 /anthropic/v1beta）或要求 API key。
+            # 自带登录不读 Claude 配置，ago 报错里回显的凭据只能靠这些值遮蔽。
+            self.secrets = [v for k, v in env.items()
+                            if k.startswith(('GEMINI_', 'GOOGLE_', 'ANTHROPIC_')) and len(v) >= 6]
+            return {k: v for k, v in env.items()
+                    if not k.startswith(('GEMINI_', 'GOOGLE_', 'ANTHROPIC_', 'CTHULHU_ANTIGRAVITY_'))}
         if self.key is None:
             self.key, self.base = claude_credentials(env, self.a['cwd'])
             self.base = effective_base(self.base, env.get('CTHULHU_ANTIGRAVITY_BASE_URL'))
@@ -39,7 +52,10 @@ class AntigravityRuntime(ProcessRuntime):
 
     def safe(self, value):
         # agy 错误可能包含 HTTP 响应和 URL，先去掉已知凭据再进入中心事件库。
-        if isinstance(value, str): return redact(value, self.key)
+        if isinstance(value, str):
+            text = redact(value, self.key)
+            for secret in self.secrets: text = text.replace(secret, '[redacted]')
+            return text
         if isinstance(value, list): return [self.safe(x) for x in value]
         if isinstance(value, dict): return {k: self.safe(v) for k, v in value.items()}
         return value
@@ -58,19 +74,26 @@ class AntigravityRuntime(ProcessRuntime):
             self.pending.pop(ident, None)
 
     async def start(self):
-        self.env()  # 没有可继承配置时在创建原生进程前失败，不尝试 Google 默认登录。
+        self.env()  # 显式入口缺凭据时在起进程前失败。
+        login = self.login
         native_dir = Path(self.sink.native_dir)
         native_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
         self.log_path = native_dir / ('acp-' + uuid.uuid4().hex + '.log')
-        await self.spawn(['agy', 'acp', '--gemini-dir', str(native_dir), '--disable-telemetry',
-                          '--log-file', str(self.log_path), '--dangerously-skip-permissions'])
+        argv = ['agy', 'acp', '--gemini-dir', str(native_dir), '--disable-telemetry',
+                '--log-file', str(self.log_path), '--dangerously-skip-permissions']
+        if not login:
+            # 只有显式入口才声明 gemini-api-key；自带登录下这条会把 agy 切到 GEMINI_API_KEY
+            # 模式并因缺 key 直接失败。
+            argv += ['--settings', '{"modelProvider":"gemini"}']
+        await self.spawn(argv)
         self.readers.append(asyncio.create_task(self.read()))
         hello = await self.request('initialize', {'protocolVersion': 1, 'clientCapabilities': {},
             'clientInfo': {'name': 'cthulhu_v4', 'version': '0.1.0'}})
         caps = hello.get('agentCapabilities') or {}
         if hello.get('protocolVersion') != 1:
             raise RuntimeError('Antigravity 未协商 ACP v1，停止以免误读原生事件')
-        await self.request('authenticate', {'methodId': 'gemini-api-key'})
+        if not login:
+            await self.request('authenticate', {'methodId': 'gemini-api-key'})
         cfg = self.mcp()
         params = {'cwd': self.a['cwd'], 'mcpServers': [{'name': 'cthulhu', 'command': cfg['command'],
             'args': cfg['args'], 'env': [{'name': k, 'value': v} for k, v in cfg['env'].items()]}]}
@@ -112,11 +135,12 @@ class AntigravityRuntime(ProcessRuntime):
         self.loading = False
         self.sink.native('runtime_config', {'backend': 'antigravity', 'session': self.session,
             'model': self.a.get('model') or (response.get('models') or {}).get('currentModelId'),
-            'auth_source': 'claude', 'base_source': 'node' if self.env().get('CTHULHU_ANTIGRAVITY_BASE_URL') else 'claude', 'availability': 'unverified'})
+            'auth_source': 'agy' if login else 'claude',
+            'base_source': 'agy' if login else 'node', 'availability': 'unverified'})
 
     async def stderr(self):
         async for line in lines(self.proc.stderr):
-            text = redact(line.decode(errors='replace'), self.key)
+            text = self.safe(line.decode(errors='replace'))
             self.stderr_tail = (self.stderr_tail + text)[-6000:]
             self.sink.native('stderr', {'text': text})
 
@@ -182,7 +206,7 @@ class AntigravityRuntime(ProcessRuntime):
                         detail = line.split('agent executor error:', 1)[1].strip()
         except OSError:
             pass
-        return 'Antigravity 原生执行失败：' + (redact(detail, self.key)[-1500:] or 'CLI 已报告终止错误，详见所属节点原生日志')
+        return 'Antigravity 原生执行失败：' + (self.safe(detail)[-1500:] or 'CLI 已报告终止错误，详见所属节点原生日志')
 
     async def run(self, text):
         if not self.proc:
