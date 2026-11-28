@@ -66,7 +66,10 @@ def effective_base(base, override=None):
 
 def credential_profile(key, base):
     # 只在节点私有状态中关联证据；不能把一套凭据/地址的失败推广到另一套配置。
-    return hashlib.sha256((base + '\0' + key).encode()).hexdigest()
+    # agy 自带登录没有 key/base，统一归入独立 profile，避免与显式网关配置混用或触发 TypeError。
+    if not key and not base:
+        return hashlib.sha256(b'agy-native-login').hexdigest()
+    return hashlib.sha256((str(base or '') + '\0' + str(key or '')).encode()).hexdigest()
 
 
 def native_env(env, key, base):
@@ -121,7 +124,8 @@ def gateway_models(key, base, env, timeout=15):
 
 async def native_login_catalog(env, timeout=30):
     """agy 自带登录：目录来自 CLI 本身，不读 Claude 设置，也不宣称推理协议已验证。"""
-    info = {'list': [], 'source': SOURCE, 'status': 'unverified', 'error': None, 'base_source': 'agy'}
+    info = {'list': [], 'source': SOURCE, 'status': 'unverified', 'error': None,
+            'base_source': 'agy', '_profile': credential_profile(None, None)}
     child_env = {k: v for k, v in env.items()
                  if not k.startswith(('GEMINI_', 'GOOGLE_', 'ANTHROPIC_', 'CTHULHU_ANTIGRAVITY_'))}
     tmp = tempfile.mkdtemp(prefix='cthulhu-agy-models-')

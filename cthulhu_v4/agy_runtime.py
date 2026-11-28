@@ -126,7 +126,7 @@ class AntigravityRuntime(ProcessRuntime):
             self.config_changed.clear()
             await self.request('session/set_model', {'sessionId': self.session, 'modelId': self.a['model']})
             target = self.a['model']
-            match = re.fullmatch(r'(.+)-(high|medium|low)', target)
+            match = re.fullmatch(r'(.+)-(xhigh|high|medium|low)', target)
             expected = {'model': match[1], 'thought_level': match[2]} if match else {'model': target}
             async def applied():
                 while any(self.config.get(k) != v for k, v in expected.items()):

@@ -220,6 +220,8 @@ class NativeLoginTests(unittest.IsolatedAsyncioTestCase):
         tmp = tempfile.TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         sink = FakeSink(); sink.native_dir = Path(tmp.name) / 'native'
+        evidence = []
+        sink.model_evidence = lambda profile, status, error, model: evidence.append((profile, status, error, model))
         agent = {'id': 'master', 'backend': 'antigravity', 'cwd': tmp.name, 'session': None, 'model': 'gemini-4-argon-high'}
         launches, envs = [], []
         original = asyncio.create_subprocess_exec
@@ -234,6 +236,9 @@ class NativeLoginTests(unittest.IsolatedAsyncioTestCase):
             try:
                 self.assertEqual(await asyncio.wait_for(rt.run('one'), 3), 'native result')
             finally: await rt.close()
+        # 自带登录下 key/base 为 None，上报模型验证证据时不能因 None 拼接崩溃。
+        self.assertEqual(len(evidence), 1)
+        self.assertEqual(evidence[0][1:], ('completed', '', 'gemini-4-argon-high'))
         # 不自带登录时不要求 Gemini key，也不强制 modelProvider；Claude 变量全部剔除。
         self.assertNotIn('modelProvider', ' '.join(launches[0]))
         # 自带登录必须复用默认状态目录，否则 ACP 找不到 OAuth 认证。
